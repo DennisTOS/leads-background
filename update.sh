@@ -78,7 +78,7 @@ while [ "$i" -lt "${#ARGS[@]}" ]; do
       if [ -n "$d" ]; then
         TARGETS+=("$d")
       else
-        echo "⚠️  未知 Agent: $a（可用: ${AGENT_NAMES[*]}）" >&2
+        echo "⚠️  未知 Agent: ${a}（可用: ${AGENT_NAMES[*]}）" >&2
       fi
       ;;
   esac
@@ -98,23 +98,25 @@ fi
 
 # ============================================================
 # 代理探测（验证连通性，不盲目采用 git 配置，不覆盖环境变量代理）
+# ⚠️ 探测目标必须是真实下载目标（raw.githubusercontent.com），
+#    不能用 gstatic 之类的通用探针——实测发现某些代理能通通用探针
+#    却对 GitHub 返回 502，误判会导致全部下载失败。
 # ============================================================
+PROBE_URL="${BASE}/README.md"
+
 probe_proxy() {
   local p="$1"
   [ -z "$p" ] && return 1
-  curl -s -o /dev/null --connect-timeout 3 --max-time 6 -x "$p" "http://www.gstatic.com/generate_204" 2>/dev/null
+  curl -s -o /dev/null --connect-timeout 4 --max-time 10 -x "$p" "$PROBE_URL" 2>/dev/null
 }
 
 detect_proxy() {
   local p=""
-  # 1) 已有环境变量代理：优先保留并验证（不覆盖）
+  # 1) 已有环境变量代理：优先验证（不覆盖）；必须能访问真实目标才采用
   for v in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy; do
     p=$(eval "echo \${$v:-}")
-    if [ -n "$p" ]; then
-      if probe_proxy "$p"; then
-        echo "$p"; return 0
-      fi
-      # 环境代理不通 → 继续尝试其他候选，但绝不 export 覆盖它
+    if [ -n "$p" ] && probe_proxy "$p"; then
+      echo "$p"; return 0
     fi
   done
   # 2) git 全局配置代理：必须验证连通性才采用
@@ -135,9 +137,9 @@ fi
 CURL_EXTRA=""
 if [ -n "$PROXY" ]; then
   CURL_EXTRA="-x $PROXY"
-  info "   已检测到可用代理: $PROXY"
+  info "   已检测到可用代理（已验证可访问 GitHub）: $PROXY"
 else
-  info "   未检测到可用代理，将直连（若已有环境变量代理则保留其设置，不覆盖）"
+  info "   未检测到可访问 GitHub 的代理，将直连尝试（已有环境变量代理不会被覆盖）"
 fi
 
 info "📦 leads-background 更新脚本 v2（安全加固版）"
@@ -282,6 +284,7 @@ FILES=(SKILL.md README.md CHANGELOG.md lint.sh update.ps1 update.sh)   # 脚本�
 update_dir() {
   local TARGET_DIR="$1"
   local changed=0
+  local failed=0
   mkdir -p "$TARGET_DIR" || { echo "  ❌ 无法创建目录 $TARGET_DIR" >&2; return 2; }
 
   # 先取远端 SHA256SUMS（仅主源）；取不到则降级为仅内容校验
@@ -321,12 +324,14 @@ update_dir() {
         echo "  ❌ $f 下载失败（主源不可达；如需使用第三方镜像请加 --allow-mirror）" >&2
       fi
       echo "     可能原因：①网络不通 ②代理未启动 ③GitHub 被拦截。可稍后重试或加 --allow-mirror" >&2
+      failed=$((failed+1))
       continue
     fi
 
     # 校验 1：内容特征（防截断 / 防替换）
     if ! validate_content "$f" "$tmp_f"; then
       rm -f "$tmp_f" 2>/dev/null
+      failed=$((failed+1))
       continue
     fi
 
@@ -340,6 +345,7 @@ update_dir() {
           echo "  🚨 $f 哈希校验失败！期望 ${expect:0:12}… 实际 ${actual:0:12}…" >&2
           echo "     已拒绝写入。请检查网络/镜像是否被劫持，或联系维护者核对 SHA256SUMS" >&2
           rm -f "$tmp_f" 2>/dev/null
+          failed=$((failed+1))
           continue
         fi
       fi
@@ -364,6 +370,7 @@ update_dir() {
       else
         rm -f "$tmp_f" 2>/dev/null
         echo "  ❌ $f 写入 .new 失败，跳过" >&2
+        failed=$((failed+1))
       fi
       continue
     fi
@@ -378,11 +385,17 @@ update_dir() {
     else
       rm -f "$tmp_f" 2>/dev/null
       echo "  ❌ $f 写入失败（权限不足？），已保持原文件不变" >&2
+      failed=$((failed+1))
     fi
   done
 
   [ -n "$SUMS" ] && rm -f "$SUMS" 2>/dev/null
 
+  # 有文件处理失败 → 绝不能报「全部已是最新」（否则误导用户以为已同步）
+  if [ "$failed" -gt 0 ]; then
+    echo "⚠️  $TARGET_DIR 有 $failed 个文件未能更新（原因见上方），当前内容可能不是最新版。" >&2
+    return 2
+  fi
   if [ "$changed" -eq 1 ]; then
     echo "📍 $TARGET_DIR 已更新，重启对应 Agent 对话即可加载新版本。"
     return 1
@@ -415,9 +428,9 @@ if [ "${#SELF_NEWS[@]}" -gt 0 ]; then
     src="${SELF_NEWS[$j]}"
     dst="${SELF_TARGETS[$j]}"
     if [ -f "$src" ] && mv -f "$src" "$dst" 2>/dev/null; then
-      echo "🔄 update.sh 自身已更新为最新版: $dst（下次运行即生效）"
+      echo "🔄 update.sh 自身已更新为最新版: ${dst}（下次运行即生效）"
     else
-      echo "⚠️ update.sh 自身替换失败，请手动执行: mv -f \"$src\" \"$dst\"" >&2
+      echo "⚠️ update.sh 自身替换失败，请手动执行: mv -f \"${src}\" \"${dst}\"" >&2
     fi
     j=$((j+1))
   done
@@ -425,7 +438,7 @@ fi
 
 echo ""
 if [ "$FAILED" -eq 1 ]; then
-  echo "⚠️ 部分目录更新失败，请查看上方错误信息后重试。"
+  echo "⚠️ 部分目录更新失败，请查看上方错误信息后重试（当前内容可能不是最新版）。"
   exit 2
 fi
 if [ "$OVERALL" -eq 0 ]; then

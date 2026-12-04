@@ -19,7 +19,7 @@ warn() { echo "⚠️  WARN : $*"; WARNS=$((WARNS+1)); }
 ok()   { echo "✅ $*"; }
 
 SKILL="SKILL.md"
-[ -f "$SKILL" ] || { echo "❌ 找不到 $SKILL（当前目录: $DIR）"; exit 1; }
+[ -f "$SKILL" ] || { echo "❌ 找不到 ${SKILL}（当前目录: ${DIR}）"; exit 1; }
 
 echo "🔍 校验目标: $DIR"
 echo ""
@@ -123,7 +123,7 @@ ok "硬性核心规则 1-6 定义齐全"
 # 被引用的执行约束编号必须存在定义
 refs=$(grep -oE "执行约束 ?#?([0-9]{1,2})" "$SKILL" | grep -oE "[0-9]{1,2}" | sort -u)
 for n in $refs; do
-  grep -qE "^${n}\." "$SKILL" || warn "引用了执行约束 #$n，但未找到对应编号定义"
+  grep -qE "^${n}\." "$SKILL" || warn "引用了执行约束 #${n}，但未找到对应编号定义"
 done
 ok "执行约束引用检查完毕"
 

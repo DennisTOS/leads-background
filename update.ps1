@@ -1,19 +1,40 @@
-# leads-background update script (Windows / PowerShell) with version check, quiet mode, multi-Agent support
-# Compares local vs remote byte size; when sizes match it also verifies content hashes
-# (guards against same-length-different-content; cloud repo is the authoritative source).
-# Primary source (raw.githubusercontent.com) fails -> auto fallback to GitHub Proxy mirrors.
+# leads-background update script v2 (Windows / PowerShell) - hardened
+#
+# Security features:
+#   1. Atomic write: download to temp -> validate -> Move-Item replace (never leaves a truncated file)
+#   2. Content validation: SKILL.md must start with --- and contain name: leads-background
+#   3. Hash verification: if SHA256SUMS is reachable (primary source only), downloads are verified
+#   4. Mirrors are opt-in (-AllowMirror); .sh / .ps1 executables are NEVER fetched from mirrors
+#   5. Automatic backup before overwrite (keeps latest 3 .bak files)
+#   6. Script updates itself LAST (downloads to .new, replaced at the very end)
+#   7. Single-target failure no longer aborts the remaining targets
+#   8. TLS 1.2 forced; optional -Proxy parameter (system proxy is used by default)
+#
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File update.ps1            update all installed Agents
-#   powershell -ExecutionPolicy Bypass -File update.ps1 -q         quiet mode (output only on real update)
-#   powershell -ExecutionPolicy Bypass -File update.ps1 codex      update only the specified Agent (workbuddy/codex/claude/cursor)
+#   powershell -ExecutionPolicy Bypass -File update.ps1              update all installed Agents
+#   powershell -ExecutionPolicy Bypass -File update.ps1 -q           quiet mode
+#   powershell -ExecutionPolicy Bypass -File update.ps1 codex        update only the specified Agent
 #   powershell -ExecutionPolicy Bypass -File update.ps1 -dir C:\custom\path
+#   powershell -ExecutionPolicy Bypass -File update.ps1 -AllowMirror allow third-party mirrors
+#   powershell -ExecutionPolicy Bypass -File update.ps1 -Proxy http://127.0.0.1:7890
+#   powershell -ExecutionPolicy Bypass -File update.ps1 -NoBackup    skip backups (not recommended)
+param(
+    [switch]$q,
+    [switch]$AllowMirror,
+    [switch]$NoBackup,
+    [string]$Proxy = "",
+    [string]$dir = "",
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$Agents
+)
+
 $ErrorActionPreference = "Stop"
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+
 $Repo = "DennisTOS/leads-background"
 $Branch = "main"
 $Base = "https://raw.githubusercontent.com/$Repo/$Branch"
-$Api = "https://api.github.com/repos/$Repo/contents"
 
-# Known Agent skill directories (only existing ones are updated; add a line for new Agents)
 $AgentDirs = @{
     "workbuddy" = "$env:USERPROFILE\.workbuddy\skills\leads-background"
     "codex"     = "$env:USERPROFILE\.codex\skills\leads-background"
@@ -21,30 +42,20 @@ $AgentDirs = @{
     "cursor"    = "$env:USERPROFILE\.cursor\skills\leads-background"
 }
 
-# candidate sources: primary + GitHub Proxy mirrors (fallback in order)
-$CandidateBases = @($Base, "https://ghproxy.com/$Base", "https://ghproxy.net/$Base", "https://mirror.ghproxy.com/$Base")
-
-$Quiet = $false
-$Targets = @()
-
-# Parse args: -q/--quiet | -dir <path> | <agent name>
-$i = 0
-while ($i -lt $args.Count) {
-    $a = $args[$i]
-    if ($a -eq "-q" -or $a -eq "--quiet") {
-        $Quiet = $true
-    } elseif ($a -eq "-dir" -or $a -eq "--dir") {
-        $i++
-        if ($i -lt $args.Count) { $Targets += $args[$i] }
-    } elseif ($AgentDirs.ContainsKey($a)) {
-        $Targets += $AgentDirs[$a]
-    } else {
-        Write-Host "WARNING: unknown Agent: $a (available: $($AgentDirs.Keys -join ', '))" -ForegroundColor Yellow
-    }
-    $i++
+# candidate sources: primary first; mirrors only when -AllowMirror
+$CandidateBases = @($Base)
+if ($AllowMirror) {
+    $CandidateBases += @("https://ghproxy.com/$Base", "https://ghproxy.net/$Base", "https://mirror.ghproxy.com/$Base")
 }
 
-# No args: collect all installed Agent directories; fall back to workbuddy if none exists
+$Targets = @()
+if ($dir) { $Targets += $dir }
+if ($Agents) {
+    foreach ($a in $Agents) {
+        if ($AgentDirs.ContainsKey($a)) { $Targets += $AgentDirs[$a] }
+        else { Write-Host "WARNING: unknown Agent: $a (available: $($AgentDirs.Keys -join ', '))" -ForegroundColor Yellow }
+    }
+}
 if ($Targets.Count -eq 0) {
     foreach ($name in $AgentDirs.Keys) {
         if (Test-Path $AgentDirs[$name]) { $Targets += $AgentDirs[$name] }
@@ -52,86 +63,171 @@ if ($Targets.Count -eq 0) {
     if ($Targets.Count -eq 0) { $Targets += $AgentDirs["workbuddy"] }
 }
 
-function Info($m) { if (-not $Quiet) { Write-Host $m } }
+function Info($m) { if (-not $q) { Write-Host $m } }
 
-Write-Host "leads-background update script"
-Write-Host "  repo: $Repo ($Branch)"
-Write-Host "  targets: $($Targets -join '; ')"
-
-function RemoteSize($f) {
-    try {
-        $r = Invoke-WebRequest -Uri "$Base/$f" -Method Head -UseBasicParsing -ErrorAction SilentlyContinue
-        $cl = $r.Headers["Content-Length"]
-        if ($cl) { return $cl }
-    } catch {}
-    try {
-        $j = Invoke-RestMethod -Uri "$Api/$f" -UseBasicParsing -ErrorAction SilentlyContinue
-        if ($j.size) { return $j.size }
-    } catch {}
-    return $null
+function Invoke-Download($url, $dest) {
+    $params = @{ Uri = $url; OutFile = $dest; UseBasicParsing = $true; ErrorAction = "Stop"; TimeoutSec = 60 }
+    if ($Proxy) { $params["Proxy"] = $Proxy }
+    Invoke-WebRequest @params
 }
 
-$files = @("SKILL.md", "README.md", "update.sh", "update.ps1")
+function Is-ExecutableFile($f) { return ($f -like "*.sh") -or ($f -like "*.ps1") }
+
+function Validate-Content($f, $path) {
+    $len = (Get-Item $path).Length
+    if ($len -lt 100) {
+        Write-Host "  WARNING: $f too small ($len bytes), likely truncated - write aborted" -ForegroundColor Yellow
+        return $false
+    }
+    if ($f -eq "SKILL.md") {
+        $head = Get-Content $path -TotalCount 20 -ErrorAction SilentlyContinue
+        if (-not ($head -and $head[0] -eq "---")) {
+            Write-Host "  ERROR: SKILL.md does not start with --- (frontmatter missing) - write aborted" -ForegroundColor Red
+            return $false
+        }
+        if (-not ($head -join "`n" -match "name:\s*leads-background")) {
+            Write-Host "  ERROR: SKILL.md missing 'name: leads-background' - write aborted" -ForegroundColor Red
+            return $false
+        }
+    }
+    if ($f -like "*.sh") {
+        $first = Get-Content $path -TotalCount 1 -ErrorAction SilentlyContinue
+        if (-not ($first -and $first.StartsWith("#!/usr/bin/env bash"))) {
+            Write-Host "  ERROR: $f shebang invalid - write aborted" -ForegroundColor Red
+            return $false
+        }
+    }
+    return $true
+}
+
+function Backup-File($path) {
+    if ($NoBackup) { return }
+    if (-not (Test-Path $path)) { return }
+    $ts = Get-Date -Format "yyyyMMdd-HHmmss"
+    $bak = "$path.bak.$ts"
+    try {
+        Copy-Item -Path $path -Destination $bak -Force -ErrorAction Stop
+        Info "  BACKUP: $(Split-Path $bak -Leaf)"
+        # keep only latest 3 backups
+        $old = Get-ChildItem -Path "$path.bak.*" -ErrorAction SilentlyContinue |
+               Sort-Object LastWriteTime -Descending | Select-Object -Skip 3
+        foreach ($o in $old) { Remove-Item $o.FullName -Force -ErrorAction SilentlyContinue }
+    } catch {
+        Write-Host "  WARNING: backup failed for $path (continuing)" -ForegroundColor Yellow
+    }
+}
+
+Write-Host "leads-background update script v2 (hardened)"
+Write-Host "  repo: $Repo ($Branch)"
+Write-Host "  targets: $($Targets -join '; ')"
+if ($AllowMirror) {
+    Write-Host "  WARNING: third-party mirrors allowed; executables still come from the primary source only" -ForegroundColor Yellow
+}
+if ($Proxy) { Write-Host "  proxy: $Proxy" }
+
+# try to fetch SHA256SUMS (primary source only)
+$Sums = $null
+try {
+    $sumsTmp = [System.IO.Path]::GetTempFileName()
+    Invoke-Download "$Base/SHA256SUMS" $sumsTmp
+    if ((Get-Item $sumsTmp).Length -gt 0) {
+        $Sums = @{}
+        foreach ($line in (Get-Content $sumsTmp)) {
+            if ($line -match "^([0-9a-fA-F]{64})\s+\.?\/?(.+)$") { $Sums[$matches[2].Trim()] = $matches[1].ToLower() }
+        }
+        Info "  HASH: SHA256SUMS loaded, hash verification enabled"
+    }
+    Remove-Item $sumsTmp -Force -ErrorAction SilentlyContinue
+} catch {
+    Info "  HASH: SHA256SUMS unavailable - falling back to size + content-signature validation"
+}
+
+# script itself goes last
+$files = @("SKILL.md", "README.md", "CHANGELOG.md", "lint.sh", "update.sh", "update.ps1")
 $overallChanged = $false
+$failed = $false
+$SelfPairs = @()
 
 foreach ($target in $Targets) {
     Write-Host ""
     Write-Host "==> $target"
     $changed = $false
-    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    try {
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+    } catch {
+        Write-Host "  ERROR: cannot create directory $target - skipped" -ForegroundColor Red
+        $failed = $true
+        continue
+    }
 
     foreach ($f in $files) {
         $localPath = Join-Path $target $f
         $oldSize = 0
         if (Test-Path $localPath) { $oldSize = (Get-Item $localPath).Length }
-        $rsize = RemoteSize $f
-        if ($rsize -and ($oldSize -eq [int]$rsize) -and (Test-Path $localPath)) {
-            # Sizes match: verify content hashes too (same length may still differ; cloud is authoritative)
-            $tmpFile = [System.IO.Path]::GetTempFileName()
-            $tmpOk = $false
-            foreach ($cb in $CandidateBases) {
-                try {
-                    Invoke-WebRequest -Uri "$cb/$f" -OutFile $tmpFile -UseBasicParsing -ErrorAction Stop
-                    $tmpOk = $true
-                    break
-                } catch {}
-            }
-            if ($tmpOk -and ((Get-Item $tmpFile).Length -ge 100)) {
-                if ((Get-FileHash $tmpFile).Hash -eq (Get-FileHash $localPath).Hash) {
-                    Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
-                    Info "  OK: $f already up to date ($oldSize bytes), skipped"
-                    continue
-                }
-                Move-Item -Force $tmpFile $localPath
-                Write-Host "  SYNC: $f same byte size but content differs, updated from remote (cloud is authoritative)"
-                $changed = $true
-                continue
-            }
-            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
-            # Content check unavailable (download failed): treat same size as up to date
-            Info "  OK: $f already up to date ($oldSize bytes), skipped"
-            continue
-        }
-        Write-Host "  Downloading $f (local $oldSize -> remote $rsize)..."
+
+        $tmpFile = [System.IO.Path]::GetTempFileName()
         $dlOk = $false
         foreach ($cb in $CandidateBases) {
+            if (($cb -ne $Base) -and (Is-ExecutableFile $f)) { continue }
             try {
-                Invoke-WebRequest -Uri "$cb/$f" -OutFile $localPath -UseBasicParsing -ErrorAction Stop
+                Invoke-Download "$cb/$f" $tmpFile
                 $dlOk = $true
                 break
             } catch {}
         }
+
         if (-not $dlOk) {
-            Write-Host "  ERROR: all sources (incl. GitHub Proxy mirrors) failed to download $f" -ForegroundColor Red
-            exit 1
+            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+            Write-Host "  ERROR: $f download failed (primary unreachable; use -AllowMirror to try third-party mirrors)" -ForegroundColor Red
+            continue
         }
-        $newSize = (Get-Item $localPath).Length
-        if ($newSize -lt 100) {
-            Write-Host "  WARNING: downloaded file too small ($newSize bytes), network may be restricted" -ForegroundColor Yellow
-            exit 1
+
+        if (-not (Validate-Content $f $tmpFile)) {
+            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+            continue
         }
-        Write-Host "  OK: $f updated -> $newSize bytes"
-        $changed = $true
+
+        if ($Sums -and $Sums.ContainsKey($f)) {
+            $actual = (Get-FileHash $tmpFile -Algorithm SHA256).Hash.ToLower()
+            $expect = $Sums[$f]
+            if ($expect -and ($expect -ne $actual)) {
+                Write-Host "  ALERT: $f hash mismatch (expected $($expect.Substring(0,12))..., got $($actual.Substring(0,12))...) - write refused" -ForegroundColor Red
+                Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+                continue
+            }
+        }
+
+        if ((Test-Path $localPath) -and ((Get-FileHash $tmpFile).Hash -eq (Get-FileHash $localPath).Hash)) {
+            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+            Info "  OK: $f already up to date ($oldSize bytes), skipped"
+            continue
+        }
+
+        if ($f -eq "update.ps1") {
+            $newPath = "$localPath.new"
+            try {
+                Move-Item -Force $tmpFile $newPath -ErrorAction Stop
+                Backup-File $localPath
+                Write-Host "  DOWNLOAD: $f staged as update.ps1.new, will be swapped at the end"
+                $SelfPairs += ,@($newPath, $localPath)
+                $changed = $true
+            } catch {
+                Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+                Write-Host "  ERROR: cannot stage $f - skipped" -ForegroundColor Red
+            }
+            continue
+        }
+
+        Backup-File $localPath
+        try {
+            Move-Item -Force $tmpFile $localPath -ErrorAction Stop
+            $newSize = (Get-Item $localPath).Length
+            Write-Host "  OK: $f updated ($oldSize -> $newSize bytes)"
+            $changed = $true
+        } catch {
+            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
+            Write-Host "  ERROR: cannot write $f (permission?) - original file kept" -ForegroundColor Red
+        }
     }
 
     if ($changed) {
@@ -142,7 +238,24 @@ foreach ($target in $Targets) {
     }
 }
 
+# swap the script itself last
+if ($SelfPairs.Count -gt 0) {
+    Write-Host ""
+    foreach ($p in $SelfPairs) {
+        try {
+            Move-Item -Force $p[0] $p[1] -ErrorAction Stop
+            Write-Host "SELF: update.ps1 replaced with latest version: $($p[1]) (effective next run)"
+        } catch {
+            Write-Host "WARNING: could not replace update.ps1. Run manually: Move-Item -Force `"$($p[0])`" `"$($p[1])`"" -ForegroundColor Yellow
+        }
+    }
+}
+
 Write-Host ""
+if ($failed) {
+    Write-Host "WARNING: some targets failed. Review the errors above and retry." -ForegroundColor Yellow
+    exit 2
+}
 if (-not $overallChanged) {
     Info "All targets are up to date, nothing to do."
 }
